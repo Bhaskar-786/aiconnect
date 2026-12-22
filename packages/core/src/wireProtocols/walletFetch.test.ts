@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import OpenAI from 'openai';
 import type { ConnectedState } from '../connectionState.ts';
 import type { ChatRequest, ProviderSession } from '../types.ts';
+import { WalletRequestError } from '../walletProvider.ts';
 import { createWalletFetch } from './walletFetch.ts';
 
 const CHAT_URL = 'https://api.openai.com/v1/chat/completions';
@@ -211,4 +212,79 @@ test('the OpenAI SDK fails on attempt 1 with BadRequestError instead of retrying
     OpenAI.BadRequestError,
   );
   assert.equal(attempts, 1);
+});
+
+const STREAM_ENDPOINTS = [
+  {
+    name: 'chat completions',
+    url: CHAT_URL,
+    body: { model: 'x', stream: true, messages: [{ role: 'user', content: 'Hi' }] },
+  },
+  { name: 'responses', url: 'https://api.openai.com/v1/responses', body: { model: 'x', stream: true, input: 'Hi' } },
+  {
+    name: 'anthropic messages',
+    url: 'https://api.anthropic.com/v1/messages',
+    body: { model: 'x', stream: true, max_tokens: 10, messages: [{ role: 'user', content: 'Hi' }] },
+  },
+  {
+    name: 'gemini',
+    url: 'https://generativelanguage.googleapis.com/v1beta/models/g:streamGenerateContent',
+    body: { contents: [{ role: 'user', parts: [{ text: 'Hi' }] }] },
+  },
+] as const;
+
+// A wallet that opens the stream with one text chunk and waits until its signal aborts, or rejects when failed.
+function streamingWallet(fail?: (reject: (error: unknown) => void) => void) {
+  const session: ProviderSession = {
+    providerId: 'aiwallet',
+    model: 'claude-haiku-5-5',
+    chat: (request) => new Promise((_resolve, reject) => {
+      request.onStart?.({ providerName: 'Claude', model: 'claude-haiku-5-5' });
+      request.onText?.('Hello ');
+      request.signal?.addEventListener('abort', () => reject(request.signal?.reason), { once: true });
+      fail?.(reject);
+    }),
+  };
+  return createWalletFetch(async () => ({ status: 'connected', providerName: 'Claude', session }));
+}
+
+test('a mid-stream timeout or custom abort errors the stream with its reason in each protocol', async () => {
+  const walletFetch = streamingWallet();
+  const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  const reasons: unknown[] = [timeout, new Error('stopped by page'), 'cancelled'];
+  for (const endpoint of STREAM_ENDPOINTS) {
+    for (const reason of reasons) {
+      const controller = new AbortController();
+      const response = await walletFetch(endpoint.url, {
+        method: 'POST', signal: controller.signal, body: JSON.stringify(endpoint.body),
+      });
+      const reading = response.text();
+      await settle();
+      controller.abort(reason);
+      await assert.rejects(reading, (error) => error === reason, `${endpoint.name} (${String(reason)})`);
+    }
+  }
+});
+
+test('a mid-stream AbortSignal.timeout rejects the stream with TimeoutError, not api_error', async () => {
+  const walletFetch = streamingWallet();
+  const response = await walletFetch(CHAT_URL, {
+    method: 'POST',
+    signal: AbortSignal.timeout(20),
+    body: JSON.stringify({ model: 'x', stream: true, messages: [{ role: 'user', content: 'Hi' }] }),
+  });
+  await assert.rejects(response.text(), (error) => (error as Error).name === 'TimeoutError');
+});
+
+test('a mid-stream provider failure without an abort still writes the protocol error event', async () => {
+  const walletFetch = streamingWallet((reject) => {
+    setTimeout(() => reject(new WalletRequestError('upstream lost', 502)), 0);
+  });
+  const response = await walletFetch(CHAT_URL, {
+    method: 'POST',
+    body: JSON.stringify({ model: 'x', stream: true, messages: [{ role: 'user', content: 'Hi' }] }),
+  });
+  const body = await response.text();
+  assert.match(body, /"message":"upstream lost"/);
+  assert.match(body, /"type":"api_error"/);
 });
